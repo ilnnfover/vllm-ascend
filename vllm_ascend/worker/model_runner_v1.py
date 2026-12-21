@@ -385,6 +385,7 @@ class NPUModelRunner(GPUModelRunner):
 
         with _torch_cuda_wrapper():
             super().__init__(vllm_config, device)
+        self.split_decode = None
         self.lookback_token_ids: CpuGpuBuffer | None = None
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
@@ -2229,6 +2230,8 @@ class NPUModelRunner(GPUModelRunner):
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if self.split_decode is not None and self.split_decode.failed:
+            raise RuntimeError("replace worker after failed split KV write")
         self._cpp_execution_time_ms = None
         profiling_chunk_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
@@ -2593,7 +2596,8 @@ class NPUModelRunner(GPUModelRunner):
                     mamba_utils.do_mamba_copy_block(preprocess_bufs)
             self._restore_c8_mxfp_loaded_v_scales(scheduler_output)
             hidden_states = self._model_forward(
-                num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds, **model_kwargs
+                num_tokens_padded, input_ids, positions, intermediate_tensors, inputs_embeds,
+                split_step=scheduler_output, **model_kwargs
             )
             self._cpp_execution_time_ms = _finish_profiling_chunk_timing(
                 profiling_chunk_config,
@@ -3195,6 +3199,7 @@ class NPUModelRunner(GPUModelRunner):
         positions: torch.Tensor | None = None,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        split_step: "SchedulerOutput | None" = None,
         **model_kwargs: dict[str, Any],
     ):
         assert self.model is not None
@@ -3238,6 +3243,13 @@ class NPUModelRunner(GPUModelRunner):
                         **self._get_engram_device_inputs(),
                     )
                 )
+        if self.split_decode is not None and split_step is not None:
+            if intermediate_tensors is None and inputs_embeds is None and not model_kwargs:
+                result = self.split_decode.forward(self, forward_context, split_step, input_ids, positions)
+                if result is not None:
+                    return result
+            else:
+                self.split_decode.reason = "unsupported_inputs"
         run_model = partial(self.model, **model_inputs)
 
         try:
@@ -3256,6 +3268,8 @@ class NPUModelRunner(GPUModelRunner):
             if executor is not None and executor.submission_in_flight:
                 executor.release()
 
+        if self.split_decode is not None and self._engram_capture_active:
+            self.split_decode.capture(self, forward_context, input_ids, positions)
         return hidden_states
 
     def _prepare_device_metadata_for_forward(
@@ -6607,6 +6621,12 @@ class NPUModelRunner(GPUModelRunner):
     def capture_model(self) -> int:
         """Capture NPU graphs and return actual graph pool memory bytes consumed."""
         parent_module_name = _get_gpu_model_runner_module_name(self)
+        from vllm_ascend import envs as ascend_envs
+
+        if ascend_envs.VLLM_ASCEND_SPLIT_DECODE != "G0":
+            from vllm_ascend.worker.split_decode import SplitDecode
+
+            self.split_decode = SplitDecode.create(self, ascend_envs.VLLM_ASCEND_SPLIT_DECODE)
         self._engram_capture_active = True
         try:
             with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(parent_module_name):

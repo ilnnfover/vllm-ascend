@@ -36,6 +36,9 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Non-sensitive experimental Qwen3 TP1 FULL decode. G0 (default, disabled),
+    # G1 (serial segments), or G2 (two compute streams).
+    "VLLM_ASCEND_SPLIT_DECODE": lambda: os.getenv("VLLM_ASCEND_SPLIT_DECODE", "G0"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
