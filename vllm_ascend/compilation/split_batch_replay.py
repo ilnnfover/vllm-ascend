@@ -147,7 +147,9 @@ class ReplayBatch:
             result=(self.result.data_ptr(), self.result.data_ptr() + self.result.nbytes),
         )
 
-    def run(self, x: torch.Tensor, metadata: torch.Tensor, observer=None) -> torch.Tensor:
+    def run(
+        self, x: torch.Tensor, metadata: torch.Tensor, observer=None, *, reverse_fixture: bool = False
+    ) -> torch.Tensor:
         """Enqueue work and join on the owner without synchronizing the device."""
         if self.failed or torch.npu.current_stream() != self.owner:
             raise RuntimeError("discard failed batch or restore original producer stream")
@@ -157,6 +159,8 @@ class ReplayBatch:
         self.failed = True
         for s, slot in zip(self.segments, self.slots):
             slot.x[: s.valid].copy_(x[s.start : s.start + s.valid])
+        if observer and hasattr(observer, "staged"):
+            observer.staged(self.owner)
         self.ready.record(self.owner)
         for i, (s, stream) in enumerate(zip(self.segments, self.updates)):
             with torch.npu.stream(stream):
@@ -168,7 +172,11 @@ class ReplayBatch:
                 if observer:
                     observer.mark(f"update_{i}_end", stream)
                 self.updated[i].record(stream)
-        for i, stream in enumerate(self.compute):
+        # Only exchange host submission order. Each side keeps its own events,
+        # captured graph, stream and original position in the result.
+        order = range(len(self.compute))
+        for i in reversed(order) if reverse_fixture else order:
+            stream = self.compute[i]
             with torch.npu.stream(stream):
                 stream.wait_event(self.updated[i])
                 if observer:
