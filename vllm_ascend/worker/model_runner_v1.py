@@ -386,6 +386,7 @@ class NPUModelRunner(GPUModelRunner):
         with _torch_cuda_wrapper():
             super().__init__(vllm_config, device)
         self.split_decode = None
+        self.teacher_forcing_override = None
         self.lookback_token_ids: CpuGpuBuffer | None = None
 
         self.device_metadata_executor: DeviceMetadataExecutor | None = None
@@ -2970,6 +2971,20 @@ class NPUModelRunner(GPUModelRunner):
             async_output.sampled_token_ids_cpu,
             async_output.async_copy_ready_event,
         )
+        if self.teacher_forcing_override is not None:
+            # In-process tests only. Keep sampled outputs and all KV storage
+            # untouched. Async input preparation consumes this separate tensor.
+            if envs.VLLM_ENABLE_V1_MULTIPROCESSING or self.speculative_config is not None:
+                raise RuntimeError("teacher forcing requires in-process non-speculative decode")
+            sampled = sampler_output.sampled_token_ids
+            ids = tuple(self.input_batch.req_ids)
+            tokens = tuple(sampled[:, 0].tolist())
+            forced = self.teacher_forcing_override(ids, tokens)
+            if set(forced) != set(ids) or any(
+                type(t) is not int or not 0 <= t < self.input_batch.vocab_size for t in forced.values()
+            ):
+                raise ValueError("expected one vocabulary token per current request")
+            self.input_batch.prev_sampled_token_ids = sampled.new_tensor([[forced[r]] for r in ids])
         return async_output
 
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
